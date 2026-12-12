@@ -6,6 +6,8 @@ import codecs
 import difflib
 import hashlib
 from itertools import islice
+from collections import Counter
+import xml.etree.ElementTree as ET
 import json
 import os
 import re
@@ -502,6 +504,66 @@ def chip_artifacts_intact(record):
         return False
 
 
+def inherited_chip_drc(chip, config, local, run, state):
+    """Allow LVS only for completed DRC whose category counts match projects."""
+    decision = {'matched': False, 'chip_counts': {}, 'project_counts': {}, 'reports': []}
+
+    def counts(path):
+        root = ET.parse(path).getroot()
+        if root.find('.//items') is None:
+            raise ValueError(f'Invalid DRC marker database: {path}')
+        result = Counter()
+        for item in root.findall('.//item'):
+            category = item.findtext('category', '').strip() or 'Uncategorized'
+            result[category] += 1
+        return result
+
+    try:
+        top = Counter()
+        for index, template in enumerate(config['commands']['top_drc']):
+            step = state['steps'].get(f'top_drc-{chip["name"]}--{index}', {})
+            if step.get('returncode') not in (0, 1):
+                raise ValueError('Chip DRC did not complete normally')
+            argv = [arg.format_map(local) for arg in template]
+            if '--output' not in argv:
+                raise ValueError('Chip DRC report location is unavailable')
+            output = Path(argv[argv.index('--output') + 1])
+            if not output.is_absolute():
+                output = Path(config['_cwd']) / output
+            status = json.loads((output / 'drc-status.json').read_text())
+            expected = 'violations' if step['returncode'] == 1 else 'passed'
+            if status.get('outcome') != expected:
+                raise ValueError('Chip DRC execution error or inconsistent status')
+            report = output / 'drc.lyrdb'
+            top.update(counts(report))
+            decision['reports'].append(str(report.resolve()))
+        decision['chip_counts'] = dict(top)
+        if not top:
+            raise ValueError('Failed chip DRC has no reported violations')
+        projects = Counter()
+        for team in dict.fromkeys(chip['projects']):
+            result = state.get('project_checks', {}).get(team, {})
+            if result.get('drc_outcome') not in ('passed', 'violations'):
+                raise ValueError(f'{team}: project DRC is unavailable or did not complete')
+            reports = {Path(name) for name in result.get('artifacts', {}).get('drc', {})
+                       if name.endswith('.lyrdb')}
+            if not reports:
+                raise ValueError(f'{team}: project DRC marker database is missing')
+            for report in sorted(reports):
+                projects.update(counts(report))
+                decision['reports'].append(str(report.resolve()))
+        decision['project_counts'] = dict(projects)
+        decision['matched'] = top == projects
+        decision['reason'] = ('Chip violations equal summed project violations by category'
+                              if decision['matched'] else 'Chip/project DRC category counts differ')
+    except (OSError, ValueError, KeyError, TypeError, ET.ParseError) as exc:
+        decision['reason'] = str(exc)
+    with STATE_LOCK:
+        state['chip_checks'][chip['name']]['drc_comparison'] = decision
+        save(run / 'chips' / chip['name'] / 'drc-comparison.json', decision)
+    return decision['matched']
+
+
 def print_build_summary(config, state):
     """Report top-level checks separately from staged project checks."""
     print('Build summary:')
@@ -866,12 +928,21 @@ def execute(args) -> None:
                     for lock in locks:
                         lock.acquire()
                     try:
+                        inherited_failure = False
                         for phase in phases:
                             label = {'integrate': 'integrating', 'top_drc': 'drc checking',
                                      'top_lvs': 'lvs checking'}[phase]
                             display.update(chip['name'], label)
-                            commands({**config, '_quiet': True}, phase, local, run, state)
-                        display.update(chip['name'], 'completed')
+                            try:
+                                commands({**config, '_quiet': True}, phase, local, run, state)
+                            except ValueError as exc:
+                                if phase != 'top_drc' or not inherited_chip_drc(chip, config, local, run, state):
+                                    raise
+                                # Retain the DRC failure, but collect LVS diagnostics as well.
+                                inherited_failure = True
+                                with STATE_LOCK:
+                                    build_errors.append(str(exc))
+                        display.update(chip['name'], 'failed' if inherited_failure else 'completed')
                     except (IntegrationError, OSError, ValueError, KeyError, TypeError) as exc:
                         display.update(chip['name'], 'failed')
                         with STATE_LOCK:

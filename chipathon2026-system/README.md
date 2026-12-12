@@ -904,3 +904,9 @@ and zero trailing padding. They still detect changed geometry, layers, text,
 properties, hierarchy, names, units or record order. Original files and download
 hashes are unchanged. This prevents timestamp-only GDS rewrites from making
 layouts dirty; it does not equate arbitrarily reordered GDS files.
+
+A chip with DRC violations still runs LVS when its marker counts match the sum
+of its projects' DRC markers per category. Equal totals with different categories
+do not qualify. Missing reports or execution errors block LVS. The comparison
+is saved in `<run>/chips/<chip>/drc-comparison.json`; the DRC failure remains
+visible and still makes the overall build fail.

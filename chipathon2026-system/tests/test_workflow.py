@@ -1908,3 +1908,73 @@ def test_project_checks_reuse_timestamp_only_gds_rewrites(tmp_path, monkeypatch)
     layout.write_bytes(gds(coordinate=100))
     validate_projects(config, staging, tmp_path, state, {}, report)
     assert phases == ['staging_audit', 'project_drc', 'project_lvs']
+
+
+def test_chip_lvs_runs_only_for_matching_project_drc_categories(tmp_path, monkeypatch):
+    from chipathon2026_integration import workflow
+    original_audit = workflow.audit_staging
+    # Equal totals with different rule counts must not qualify.
+    for scenario in ('match', 'different_rules', 'missing_project', 'execution_error'):
+        monkeypatch.setattr(workflow, 'audit_staging', original_audit)
+        case = tmp_path / scenario
+        case.mkdir()
+        run, invoke = setup(case)
+        config_path = case / 'workflow.yaml'
+        config = yaml.safe_load(config_path.read_text())
+        script = '''import sys, json
+from pathlib import Path
+output = Path(sys.argv[1]); output.mkdir(parents=True, exist_ok=True)
+(output/'drc.lyrdb').write_text('<report-database><items><item><category>spacing</category></item><item><category>width</category></item></items></report-database>')
+(output/'drc-status.json').write_text(json.dumps({{'outcome':sys.argv[2]}}))
+raise SystemExit(1 if sys.argv[2] == 'violations' else 2)
+'''
+        config['commands']['top_drc'] = [[sys.executable, '-c', script,
+            '{run_root}/top-drc', 'execution_error' if scenario == 'execution_error' else 'violations',
+            '--output', '{run_root}/top-drc']]
+        config_path.write_text(yaml.safe_dump(config))
+        assert invoke('prepare') == 0
+        (run / 'selection.json').write_text(json.dumps({'files': ['A01/info.yaml']}))
+        assert invoke('stage') == 0
+        project_report = run / 'project.lyrdb'
+        categories = ['spacing', 'width'] if scenario != 'different_rules' else ['spacing', 'spacing']
+        project_report.write_text('<report-database><items>' + ''.join(
+            f'<item><category>{category}</category></item>' for category in categories) + '</items></report-database>')
+        state = json.loads((run / 'state.json').read_text())
+        state['project_checks']['A01'].update(drc='fail', drc_outcome='violations',
+            artifacts={'drc': {str(project_report): 'recorded hash'}})
+        (run / 'state.json').write_text(json.dumps(state))
+        if scenario == 'missing_project':
+            project_report.unlink()
+        monkeypatch.setattr(workflow, 'audit_staging', lambda *args: None)
+        assert invoke('build') == 1  # DRC failures remain failures, even when LVS runs.
+        assert ('top_lvs' in (case / 'order').read_text().splitlines()) == (scenario == 'match')
+        decision = json.loads((run / 'chips/chip/drc-comparison.json').read_text())
+        assert decision['matched'] == (scenario == 'match')
+        status = json.loads((run / 'chips/chip/status.json').read_text())
+        assert status['drc'] == 'fail'
+        assert status['lvs'] == ('pass' if scenario == 'match' else 'not run')
+
+
+def test_chip_drc_comparison_sums_multiple_project_reports(tmp_path):
+    from chipathon2026_integration.workflow import inherited_chip_drc
+    (tmp_path / 'chips/chip').mkdir(parents=True)
+    output = tmp_path / 'top'
+    output.mkdir()
+    (output / 'drc-status.json').write_text(json.dumps({'outcome': 'violations'}))
+    def report(path, categories):
+        path.write_text('<report-database><items>' + ''.join(
+            '<item>' + (f'<category>{category}</category>' if category else '') + '</item>'
+            for category in categories) + '</items></report-database>')
+    report(output / 'drc.lyrdb', ['spacing', 'width', None])
+    report(tmp_path / 'A01.lyrdb', ['spacing'])
+    report(tmp_path / 'B02.lyrdb', ['width', None])
+    chip = {'name': 'chip', 'projects': ['A01', 'B02']}
+    config = {'_cwd': str(tmp_path), 'commands': {'top_drc': [['check', '--output', str(output)]]}}
+    state = {'steps': {'top_drc-chip--0': {'returncode': 1}}, 'chip_checks': {'chip': {}},
+             'project_checks': {team: {'drc_outcome': 'violations',
+                'artifacts': {'drc': {str(tmp_path / f'{team}.lyrdb'): 'hash'}}} for team in chip['projects']}}
+    assert inherited_chip_drc(chip, config, {}, tmp_path, state)
+    decision = state['chip_checks']['chip']['drc_comparison']
+    assert decision['chip_counts'] == decision['project_counts'] == {'spacing': 1, 'width': 1, 'Uncategorized': 1}
+    report(tmp_path / 'B02.lyrdb', ['width', 'spacing'])
+    assert not inherited_chip_drc(chip, config, {}, tmp_path, state)

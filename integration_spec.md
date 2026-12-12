@@ -3292,3 +3292,16 @@ fingerprints as well, so raw file hashes do not override timestamp-insensitive
 identity. Byte hashes remain in download records, review guards and provenance.
 This supersedes byte-only GDS freshness for these checks. Existing byte-keyed
 GDS cache records may require one initial check to establish the new identity.
+
+
+A chip DRC failure may continue to top-level LVS when its completed marker
+counts equal the sum of completed project DRC marker counts for that chip,
+compared per category (including Uncategorized), not merely by total count.
+Count each `.lyrdb` item using its category text; count projects once per chip.
+Use retained project report paths, including reused cache artifacts. Missing or
+invalid reports, project DRC not run/execution errors, chip execution errors,
+and unequal category counts block LVS. Persist counts, report paths and the
+comparison decision in chip state and `chips/<chip>/drc-comparison.json`.
+The exception permits LVS execution only: preserve the chip DRC failure and
+overall failure result. This supersedes unconditional DRC-pass gating of chip
+LVS; normal passing DRC continues to LVS as before.
